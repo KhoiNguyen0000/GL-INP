@@ -5,7 +5,7 @@ import numpy as np
 from tqdm import tqdm
 import warnings
 
-from utils.seed_everything import setup_seed
+from utils.seed_everything import capture_rng_state, restore_rng_state, setup_seed
 from utils.logger import get_logger
 from utils.evaluate import evaluation_batch
 from utils.Soft_mining_loss import global_cosine_hm_adaptive
@@ -99,8 +99,11 @@ def main(args):
     # Model Preparation
     Bottleneck = []
     INP_Guided_Decoder = []
-    INP_Extractor = []
+    INP_Extractor_Global = []
+    INP_Extractor_Local = []
     Layer_MoEs = []
+    no_moe = getattr(args, 'no_moe', False)
+    no_local = getattr(args, 'no_local', False)
     # bottleneck
     Bottleneck.append(Mlp(embed_dim, embed_dim * 4, embed_dim, drop=0.))
     Bottleneck = nn.ModuleList(Bottleneck)
@@ -110,37 +113,36 @@ def main(args):
                     [nn.Parameter(torch.randn(args.INP_num, embed_dim))
                      for _ in range(1)])
 
-    # INP Extractor
-    for i in range(1):
-        blk = Aggregation_Block(dim=embed_dim, num_heads=num_heads, mlp_ratio=4.,
-                                qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-8))
-        INP_Extractor.append(blk)
-    INP_Extractor = nn.ModuleList(INP_Extractor)
+    # Global and local INP extractors use independent attention and FFN weights.
+    INP_Extractor_Global.append(
+        Aggregation_Block(dim=embed_dim, num_heads=num_heads, mlp_ratio=4.,
+                          qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-8))
+    )
+    INP_Extractor_Global = nn.ModuleList(INP_Extractor_Global)
 
-    # MoE module 
-    # for _ in target_layers:
-    #     moe = SparseExpert(
-    #         dim=embed_dim,
-    #         hidden_dim=embed_dim,
-    #         num_experts=4,
-    #         top_k=2,
-    #     )
-    #     Layer_MoEs.append(moe)
-    # Layer_MoEs = nn.ModuleList(Layer_MoEs)
+    if no_local:
+        INP_Extractor_Local = None
+    else:
+        INP_Extractor_Local.append(
+            Aggregation_Block(dim=embed_dim, num_heads=num_heads, mlp_ratio=4.,
+                              qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-8))
+        )
+        INP_Extractor_Local = nn.ModuleList(INP_Extractor_Local)
 
-    #MoE module (weight sharing)
-
-    MoE = SparseExpert(
+    # Shared MoE module (disabled when --no_moe is set)
+    if no_moe:
+        MoE = None
+        Layer_MoEs = None
+    else:
+        MoE = SparseExpert(
             dim=embed_dim,
             hidden_dim=embed_dim,
             num_experts=4,
             top_k=2,
         )
-    
-    Layer_MoEs = nn.ModuleList([
-        MoE for _ in target_layers
-    ]) # Các tầng đều dùng chung một MoE
-
+        Layer_MoEs = nn.ModuleList([
+            MoE for _ in target_layers
+        ])  # Các tầng đều dùng chung một MoE
 
     # INP_Guided_Decoder
     for i in range(8):
@@ -149,26 +151,40 @@ def main(args):
         INP_Guided_Decoder.append(blk)
     INP_Guided_Decoder = nn.ModuleList(INP_Guided_Decoder)
 
-    if args.local_type == "MTDL":
-        if args.window_size != 3:
-            raise ValueError("MTDL currently uses a fixed 3x3 kernel.")
-        Local_Attention = MTDLLocalBlock(
-            dim=embed_dim,
-            num_heads=num_heads,
-            depth=args.mtdl_depth,
-        )
+    # Local spatial branch (disabled when --no_local is set)
+    if no_local:
+        Local_Branch = None
     else:
-        from models.local_attention import LocalSelfAttention
+        if args.local_type == "MTDL":
+            if args.window_size != 3:
+                raise ValueError("MTDL currently uses a fixed 3x3 kernel.")
+            Local_Branch = MTDLLocalBlock(
+                dim=embed_dim,
+                num_heads=num_heads,
+                depth=args.mtdl_depth,
+            )
+        else:
+            from models.local_attention import LocalSelfAttention
+            Local_Branch = LocalSelfAttention(
+                dim=embed_dim,
+                num_heads=num_heads,
+                window_size=args.window_size,
+            )
 
-        Local_Attention = LocalSelfAttention(
-            dim=embed_dim,
-            num_heads=num_heads,
-            window_size=args.window_size,
-        )
-
-    model = INP_Former(encoder=encoder, bottleneck=Bottleneck, aggregation=INP_Extractor, decoder=INP_Guided_Decoder,
-                             target_layers=target_layers,  remove_class_token=True, fuse_layer_encoder=fuse_layer_encoder,
-                             fuse_layer_decoder=fuse_layer_decoder, prototype_token=INP, layer_moes=Layer_MoEs, local_attention=Local_Attention)
+    model = INP_Former(
+        encoder=encoder,
+        bottleneck=Bottleneck,
+        aggregation_global=INP_Extractor_Global,
+        aggregation_local=INP_Extractor_Local,
+        decoder=INP_Guided_Decoder,
+        target_layers=target_layers,
+        remove_class_token=True,
+        fuse_layer_encoder=fuse_layer_encoder,
+        fuse_layer_decoder=fuse_layer_decoder,
+        prototype_token=INP,
+        layer_moes=Layer_MoEs,
+        local_branch=Local_Branch,
+    )
     model = model.to(device)
 
     print_fn(
@@ -177,23 +193,45 @@ def main(args):
         f"| batch_size={args.batch_size} | epochs={args.total_epochs} "
         f"| augment={args.augment}"
     )
-
+    local_name = type(model.local_branch).__name__ if model.local_branch is not None else "None"
+    moe_str = (
+        f"unique_MoE={len({id(m) for m in model.layer_moes})} "
+        f"| experts={len(model.layer_moes[0].experts)} | top_k={model.layer_moes[0].top_k}"
+        if model.layer_moes is not None else "MoE=None(avg)"
+    )
+    local_blk_cnt = len(model.aggregation_local) if model.aggregation_local is not None else 0
+    attn_mode = "separate" if model.aggregation_local is not None else "global_only"
     print_fn(
-        f"MODEL | local={type(model.local_attention).__name__} "
-        f"| mtdl_depth={args.mtdl_depth} "
-        f"| target_layers={model.target_layers} "
-        f"| unique_MoE={len({id(m) for m in model.layer_moes})} "
-        f"| experts={len(model.layer_moes[0].experts)} "
-        f"| top_k={model.layer_moes[0].top_k}"
-        f"| loss_weight={args.loss_weight}"
+        f"MODEL | local={local_name} | mtdl_depth={args.mtdl_depth} "
+        f"| target_layers={model.target_layers} | {moe_str} "
+        f"| attention_weights={attn_mode} "
+        f"| global_blocks={len(model.aggregation_global)} | local_blocks={local_blk_cnt} "
+        f"| loss_weight={args.loss_weight} | gamma={args.gamma}"
     )
     if args.phase == 'train':
         # Model Initialization
-        trainable = nn.ModuleList([Bottleneck, INP_Guided_Decoder, INP_Extractor, INP,MoE,Local_Attention])
+        trainable = nn.ModuleList([
+            m for m in [
+                Bottleneck, INP_Guided_Decoder,
+                INP_Extractor_Global, INP_Extractor_Local, INP, MoE, Local_Branch
+            ]
+            if m is not None
+        ])
+        decoder_proj_init_std = getattr(args, 'decoder_proj_init_std', 0.01)
+        inp_extractor_init_std = getattr(args, 'inp_extractor_init_std', 0.02)
+        init_std_by_layer = {block.attn.proj: decoder_proj_init_std for block in INP_Guided_Decoder}
+        init_std_by_layer.update({
+            m: inp_extractor_init_std
+            for extractor in (INP_Extractor_Global, INP_Extractor_Local)
+            if extractor is not None
+            for m in extractor.modules()
+            if isinstance(m, nn.Linear)
+        })
         for m in trainable.modules():
             if isinstance(m, nn.Linear):
-                trunc_normal_(m.weight, std=0.01, a=-0.03, b=0.03)
-                if isinstance(m, nn.Linear) and m.bias is not None:
+                std = init_std_by_layer.get(m, 0.01)
+                trunc_normal_(m.weight, std=std, a=-3 * std, b=3 * std)
+                if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
             elif isinstance(m, nn.LayerNorm):
                 nn.init.constant_(m.bias, 0)
@@ -202,6 +240,9 @@ def main(args):
         optimizer_kwargs = dict(betas=(0.9, 0.999), weight_decay=args.weight_decay, amsgrad=True, eps=1e-10)
         if args.optimizer_profile == 'adamw-linear':
             optimizer = torch.optim.AdamW(trainable.parameters(), lr=args.lr, **optimizer_kwargs)
+            lr_scheduler = WarmLinearScheduler(optimizer, total_iters=total_iters)
+        elif args.optimizer_profile == 'stableadamw-linear':
+            optimizer = StableAdamW(trainable.parameters(), lr=args.lr, **optimizer_kwargs)
             lr_scheduler = WarmLinearScheduler(optimizer, total_iters=total_iters)
         else:
             optimizer = StableAdamW(trainable.parameters(), lr=args.lr, **optimizer_kwargs)
@@ -212,8 +253,70 @@ def main(args):
                  f'| final_lr={args.lr * 0.1:g} | weight_decay={args.weight_decay:g}')
         print_fn('train image number:{}'.format(len(train_data)))
 
+        start_epoch = 0
+
+        if args.resume:
+            # Dùng checkpoint do chính bạn tạo.
+            checkpoint = torch.load(
+                args.resume,
+                map_location='cpu',
+                weights_only=False,
+            )
+
+            required = {'model', 'optimizer', 'scheduler', 'epoch'}
+
+            if not isinstance(checkpoint, dict) or not required.issubset(checkpoint):
+                raise ValueError(
+                    'Checkpoint chỉ có weights hoặc thiếu thông tin resume. '
+                    'Cần đủ: model, optimizer, scheduler, epoch.'
+                )
+
+            start_epoch = int(checkpoint['epoch']) + 1
+
+            if not 0 < start_epoch < args.total_epochs:
+                raise ValueError(
+                    f'Checkpoint đã hoàn thành {start_epoch} epoch, '
+                    f'nhưng total_epochs={args.total_epochs}.'
+                )
+
+            # Kiểm tra tiến độ scheduler khớp số batch hiện tại.
+            expected_steps = start_epoch * len(train_dataloader)
+            saved_steps = checkpoint['scheduler'].get('last_epoch')
+
+            if saved_steps != expected_steps:
+                raise ValueError(
+                    f'Scheduler đã chạy {saved_steps} bước, '
+                    f'nhưng cấu hình hiện tại suy ra {expected_steps} bước. '
+                    'Kiểm tra lại dataset và batch size.'
+                )
+
+            model.load_state_dict(checkpoint['model'], strict=True)
+            optimizer.load_state_dict(checkpoint['optimizer'])
+            lr_scheduler.load_state_dict(checkpoint['scheduler'])
+            rng_state = checkpoint.get("rng_state")
+            if rng_state is not None:
+                restore_rng_state(rng_state)
+                print_fn("RESUME_RNG | status=restored")
+            else:
+                print_fn("RESUME_RNG | status=missing | legacy checkpoint")
+
+            print_fn(
+                f'RESUME | checkpoint={args.resume} '
+                f'| completed_epochs={start_epoch} '
+                f'| next_epoch={start_epoch + 1} '
+                f'| scheduler_step={lr_scheduler.last_epoch} '
+                f'| current_lr={optimizer.param_groups[0]["lr"]:g}'
+            )
+
+            del checkpoint
+        else:
+            print_fn(
+                f'INIT | linear_std=0.01 | inp_extractor_init_std={inp_extractor_init_std:g} '
+                f'| decoder_proj_init_std={decoder_proj_init_std:g}'
+            )
+
         # Train
-        for epoch in range(args.total_epochs):
+        for epoch in range(start_epoch, args.total_epochs):
             model.train()
             loss_list = []
             if args.log_loss_components:
@@ -221,7 +324,7 @@ def main(args):
             for img, _ in tqdm(train_dataloader, ncols=80):
                 img = img.to(device)
                 en, de, g_loss = model(img)
-                rec_loss = global_cosine_hm_adaptive(en, de, y=3)
+                rec_loss = global_cosine_hm_adaptive(en, de, y=args.gamma)
                 loss = rec_loss + args.loss_weight * g_loss
                 optimizer.zero_grad()
                 loss.backward()
@@ -238,6 +341,18 @@ def main(args):
                     np.mean(rec_loss_list), np.mean(coherence_loss_list))
             print_fn(epoch_log)
             # calculate Metrics
+
+            if (epoch + 1) % 100 == 0: 
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": lr_scheduler.state_dict(),
+                        "epoch": epoch,  # Chỉ số bắt đầu từ 0.
+                        "rng_state": capture_rng_state(),
+                    },
+                    os.path.join(args.save_dir, args.save_name, f"model_epoch{epoch+1}.pth"),
+                )
             if epoch + 1 == args.total_epochs:
                 print_fn(f'EVAL | epoch [{epoch + 1}/{args.total_epochs}]')
                 auroc_sp_list, ap_sp_list, f1_sp_list = [], [], []
@@ -262,16 +377,51 @@ def main(args):
                 print_fn('Mean: I-Auroc:{:.4f}, I-AP:{:.4f}, I-F1:{:.4f}, P-AUROC:{:.4f}, P-AP:{:.4f}, P-F1:{:.4f}, P-AUPRO:{:.4f}'.format(
                         np.mean(auroc_sp_list), np.mean(ap_sp_list), np.mean(f1_sp_list),
                         np.mean(auroc_px_list), np.mean(ap_px_list), np.mean(f1_px_list), np.mean(aupro_px_list)))
-                torch.save(model.state_dict(), os.path.join(args.save_dir, args.save_name, 'model_last.pth'))
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": lr_scheduler.state_dict(),
+                        "epoch": epoch,  # Chỉ số bắt đầu từ 0.
+                        "rng_state": capture_rng_state(),
+                    },
+                    os.path.join(args.save_dir, args.save_name, f"model_epoch{epoch+1}.pth"),
+                )
                 model.train()
             elif args.save_full:
-                torch.save(model.state_dict(), os.path.join(args.save_dir, args.save_name, f'model_epoch{epoch}.pth'))
+                torch.save(
+                    {
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": lr_scheduler.state_dict(),
+                        "epoch": epoch,  # Chỉ số bắt đầu từ 0.
+                        "rng_state": capture_rng_state(),
+                    },
+                    os.path.join(args.save_dir, args.save_name, f"model_epoch{epoch+1}.pth"),
+                )
     elif args.phase == 'test':
         # Test
         checkpoint_path = args.checkpoint_path or os.path.join(
             args.save_dir, args.save_name, 'model_last.pth'
         )
-        model.load_state_dict(torch.load(checkpoint_path, map_location='cpu'), strict=True)
+        # Load checkpoint do chính bạn lưu.
+        checkpoint = torch.load(
+            checkpoint_path,
+            map_location='cpu',
+            weights_only=False,
+        )
+
+        # Checkpoint mới chứa model/optimizer/scheduler/epoch.
+        # Checkpoint cũ chứa trực tiếp model.state_dict().
+        if isinstance(checkpoint, dict) and 'model' in checkpoint:
+            state_dict = checkpoint['model']
+        else:
+            state_dict = checkpoint
+
+        model.load_state_dict(state_dict, strict=True)
+
+        # Giải phóng cả optimizer state không cần dùng khi inference.
+        del state_dict, checkpoint
         auroc_sp_list, ap_sp_list, f1_sp_list = [], [], []
         auroc_px_list, ap_px_list, f1_px_list, aupro_px_list = [], [], [], []
         model.eval()
@@ -310,7 +460,12 @@ if __name__ == "__main__":
     parser.add_argument('--save_name', type=str, default='INP-Former-Multi-Class')
     parser.add_argument('--checkpoint_path', type=str, default=None,
                         help='Path to a model checkpoint for testing; defaults to model.pth in the run directory.')
-
+    parser.add_argument(
+        '--resume',
+        type=str,
+        default=None,
+        help='Resume training from a checkpoint containing model, optimizer, scheduler and epoch.',
+    )
     # model info
     parser.add_argument('--encoder', type=str, default='dinov2reg_vit_base_14') # 'dinov2reg_vit_small_14' or 'dinov2reg_vit_base_14' or 'dinov2reg_vit_large_14'
     parser.add_argument('--input_size', type=int, default=448)
@@ -318,9 +473,14 @@ if __name__ == "__main__":
     parser.add_argument('--INP_num', type=int, default=6)
     parser.add_argument('--window_size',type=int,default=3)
     parser.add_argument('--mtdl_depth',type=int,default=1)
+    parser.add_argument('--inp_extractor_init_std', type=float, default=None,
+                        help='Linear initialization std for both INP extractors (fresh training default: 0.02).')
+    parser.add_argument('--decoder_proj_init_std', type=float, default=0.01,
+                        help='Initialization std for decoder attention output projections on a fresh run.')
+    parser.add_argument('--gamma',type=int,default=3)
     # training info
     parser.add_argument('--seed', type=int, default=1)
-    parser.add_argument('--optimizer_profile', choices=('original', 'adamw-linear'), default='original',
+    parser.add_argument('--optimizer_profile', choices=('original', 'adamw-linear','stableadamw-linear'), default='original',
                         help='Choose StableAdamW with cosine decay or AdamW with linear decay.')
     parser.add_argument('--lr', type=float, default=None,
                         help='Peak learning rate; defaults to 3e-4 for adamw-linear or 1e-3 for original.')
@@ -336,7 +496,19 @@ if __name__ == "__main__":
     parser.add_argument('--local_type',type=str,choices=('local_attention','MTDL'),default='local_attention')
     parser.add_argument('--save_full', action='store_true')
 
+    # ablation info
+    parser.add_argument('--no_moe', action='store_true',
+                        help='Ablation: disable Shared MoE and use uniform layer averaging.')
+    parser.add_argument('--no_local', action='store_true',
+                        help='Ablation: disable MTDL local branch and Stage-2 local INP extractor.')
+
     args = parser.parse_args()
+    if args.resume:
+        if args.phase != 'train':
+            parser.error('--resume requires --phase train.')
+
+        if not os.path.isfile(args.resume):
+            parser.error(f'Checkpoint not found: {args.resume}')
     custom_optimizer_settings = args.lr is not None or args.weight_decay != 1e-4
     if args.lr is None:
         args.lr = 3e-4 if args.optimizer_profile == 'adamw-linear' else 1e-3
@@ -344,7 +516,14 @@ if __name__ == "__main__":
         parser.error('--lr must be finite and greater than zero.')
     if not np.isfinite(args.weight_decay) or args.weight_decay < 0:
         parser.error('--weight_decay must be finite and non-negative.')
+    if args.inp_extractor_init_std is None:
+        args.inp_extractor_init_std = 0.02 if args.phase == 'train' and not args.resume else 0.01
+    if not np.isfinite(args.inp_extractor_init_std) or args.inp_extractor_init_std <= 0:
+        parser.error('--inp_extractor_init_std must be finite and greater than zero.')
+    if not np.isfinite(args.decoder_proj_init_std) or args.decoder_proj_init_std <= 0:
+        parser.error('--decoder_proj_init_std must be finite and greater than zero.')
     args.save_name = args.save_name +f"batch_size={args.batch_size}" +f'_seed={args.seed}_dataset={args.dataset}_Encoder={args.encoder}_Resize={args.input_size}_Crop={args.crop_size}_INP_num={args.INP_num}_winsize={args.window_size}'
+    
     if args.augment:
         args.save_name += "_Aug"
     if args.optimizer_profile != 'original':
@@ -352,11 +531,22 @@ if __name__ == "__main__":
     if custom_optimizer_settings:
         args.save_name += f'_LR={args.lr:g}_WD={args.weight_decay:g}'
     
-    args.save_name += f"_Local={args.local_type}"
-    if args.local_type == "MTDL" and args.mtdl_depth > 1:
-        args.save_name += f"_Depth={args.mtdl_depth}"
-    args.save_name += "_MoE_Sharing"
+    if args.no_local:
+        args.save_name += "_NoLocal"
+    else:
+        args.save_name += f"_Local={args.local_type}"
+        if args.local_type == "MTDL" and args.mtdl_depth > 1:
+            args.save_name += f"_Depth={args.mtdl_depth}"
+    if args.no_moe:
+        args.save_name += "_NoMoE"
+    else:
+        args.save_name += "_MoE_Sharing"
     args.save_name += f"_loss_weight={args.loss_weight}"
+    args.save_name += f"_gamma={args.gamma}"
+    if args.inp_extractor_init_std != 0.01:
+        args.save_name += f'_INPExtractorStd={args.inp_extractor_init_std:g}'
+    if args.decoder_proj_init_std != 0.01:
+        args.save_name += f'_DecoderProjStd={args.decoder_proj_init_std:g}'
     logger = get_logger(args.save_name, os.path.join(args.save_dir, args.save_name))
     print_fn = logger.info
     device = 'cuda:0' if torch.cuda.is_available() else 'cpu'

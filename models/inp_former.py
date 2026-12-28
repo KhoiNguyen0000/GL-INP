@@ -9,8 +9,9 @@ class INP_Former(nn.Module):
             self,
             encoder,
             bottleneck,
-            aggregation, # INP Extractor 
-            local_attention, # Local self-attention module
+            aggregation_global, # Global INP Extractor
+            aggregation_local, # Local INP Extractor 
+            local_branch, # Local self-attention module
             decoder,
             layer_moes, # Encoder layers that input to MoE
             target_layers =[2, 3, 4, 5, 6, 7, 8, 9], # fused encoder layers feed to INP Extractor, bottle neck
@@ -25,16 +26,21 @@ class INP_Former(nn.Module):
         self.bottleneck = bottleneck
 
         #Inp Extractor
-        self.aggregation = aggregation
-        self.local_attention = local_attention
+        self.aggregation_global = aggregation_global
+        self.aggregation_local = aggregation_local
+        self.local_branch = local_branch
         #Inp guided decoder
         self.decoder = decoder
 
-        if len(layer_moes) != len(target_layers):
-            raise ValueError("Need one MoE for each target layer.")
+        if layer_moes is not None:
+            if len(layer_moes) != len(target_layers):
+                raise ValueError("Need one MoE for each target layer.")
+            if not remove_class_token:
+                raise ValueError("Use remove_class_token=True for patch-wise MoE.")
 
-        if not remove_class_token:
-            raise ValueError("Use remove_class_token=True for patch-wise MoE.")
+        if (local_branch is None) != (aggregation_local is None):
+            raise ValueError("local_branch and aggregation_local must both be set or both be None.")
+
         self.layer_moes = layer_moes
         self.target_layers = target_layers
         self.fuse_layer_encoder = fuse_layer_encoder
@@ -76,25 +82,38 @@ class INP_Former(nn.Module):
         if self.remove_class_token:
             en_list = [e[:, 1 + self.encoder.num_register_tokens:, :] for e in en_list]
         
-        x = self.fuse_feature(en_list) # feature for bottle-neck, shape  [B, N, C]
+        x = self.fuse_feature(en_list) # feature for bottle-neck, shape  [B, 784, 768]
 
-        # Xử lý riêng từng tầng bằng MoE rồi cộng lại.
-        x_moe = self.fuse_moe_features(en_list)       # [B, N, C]
+        # Ablation: dùng shared-weight MoE nếu có, ngược lại dùng uniform average (x)
+        if self.layer_moes is not None:
+            x_proto = self.fuse_moe_features(en_list)       # [B, 784, 768]
+        else:
+            x_proto = x                                     # [B, 784, 768]
 
-        # Local self-attention 
-        x_local = self.local_attention(x_moe, side, side)
-        
-        # INP Extractor
-        agg_prototype = self.prototype_token
-        for i, blk in enumerate(self.aggregation):
-            agg_prototype = blk(agg_prototype.unsqueeze(0).repeat((B, 1, 1)), x_local)
+        # Stage 1: Global INP Extractor
+        agg_prototype_global = self.prototype_token.unsqueeze(0).expand(B, -1, -1) # [B,6,768]
+        # unsqueeze(0):        [1, 6, 768]
+        # expand(B, -1, -1):   [B, 6, 768]
+        for i, blk in enumerate(self.aggregation_global):
+            # Query input:     [B, 6, 768]
+            # Key/value input: [B, 784, 768]
+            agg_prototype_global = blk(agg_prototype_global, x_proto)  # Output: [B, 6, 768]
 
-        #INP Coherence Loss
-        g_loss = self.gather_loss(x * len(en_list), agg_prototype) 
+        # Stage 2: Local branch + Local INP Extractor (bỏ qua khi --no_local)
+        if self.local_branch is not None and self.aggregation_local is not None:
+            x_local = self.local_branch(x_proto, side, side) # [B, 784, 768] -> MTDL [B, 768, 28, 28] -> [B, 784, 768]
+            agg_prototype = agg_prototype_global # [B, 6, 768]
+            for i, blk in enumerate(self.aggregation_local):
+                agg_prototype = blk(agg_prototype, x_local) # [B, 6, 768]
+        else:
+            agg_prototype = agg_prototype_global
+
+        # INP Coherence Loss
+        g_loss = self.gather_loss(x * len(en_list), agg_prototype)
+
         """
         Because x is average of encoder layers -> sum(encoder layers) = x * len(en_list)
         """
-
 
         # Bottle-neck
         for i, blk in enumerate(self.bottleneck):

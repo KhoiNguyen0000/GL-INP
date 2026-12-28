@@ -1,6 +1,17 @@
 .vscode/
+.DS_Store
 
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+
+tests/
+backbones/
+saved_results/
+logs/
+*.log
+*.pth
+*.pt
+*.ckpt
+
