@@ -26,7 +26,7 @@ Unsupervised industrial anomaly detection identifies defective products and loca
 - **Real-IAD**: 30 multi-view object categories (standard single-view split).
 
 ### Hardware
-- GPU: NVIDIA RTX PRO 6000 Blackwell (96 GB)
+- GPU: Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, 96 GB)
 
 ### Main Results (%)
 
@@ -44,7 +44,7 @@ Unsupervised industrial anomaly detection identifies defective products and loca
 ## Requirements
 
 ### Hardware
-- CUDA-capable GPU
+- GPU: Google Colab G4 (NVIDIA RTX PRO 6000 Blackwell, 96 GB)
 
 ### Software
 - Python 3.13
