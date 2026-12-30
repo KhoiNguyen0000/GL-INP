@@ -1,193 +1,104 @@
 # GL-INP: Global-to-Local Intrinsic Normal Prototypes with Shared-Weight Mixture-of-Experts for Multi-Class Industrial Anomaly Detection
 
-[![Python](https://img.shields.io/badge/Python-3.13-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.11-EE4C2C.svg?logo=pytorch)](https://pytorch.org/)
-[![Backbone](https://img.shields.io/badge/Backbone-DINOv2--R%20ViT--B%2F14-blue)](#overview)
-[![Benchmarks](https://img.shields.io/badge/Benchmarks-MVTec--AD%20%7C%20VisA%20%7C%20Real--IAD-green)](#main-results)
+This repository contains the official PyTorch implementation of our research paper **GL-INP**, extending [INP-Former](https://arxiv.org/abs/2503.02424) for unified multi-class unsupervised industrial anomaly detection.
 
-**Official PyTorch implementation of *GL-INP***  
-**Authors:** Nguyen Tan Khoi Nguyen, Huynh Cong Viet Ngu\*  
-**Affiliation:** FPT University, Ho Chi Minh Campus, Vietnam  
-**Contact:** `nguyennguyentankhoi@gmail.com`, `nguhcv@fe.edu.vn`
+## Abstract
 
----
+Unsupervised industrial anomaly detection identifies defective products and localizes anomalous regions using only defect-free training images. INP-Former achieves strong memory-free performance by extracting Intrinsic Normal Prototypes (INPs) directly from each test image to guide feature reconstruction. However, uniform averaging of intermediate encoder features limits depth-specific processing, while single-stage global prototype extraction can blur fine-grained 2D spatial structures. We propose **GL-INP**, an enhanced INP-Former integrating a *shared-weight multi-layer Mixture-of-Experts (MoE)* with *two-stage global-to-local prototype extraction*. A compact sparse MoE shared across intermediate frozen DINOv2 layers enables token-wise specialization while reducing MoE parameters by 87.5% relative to per-layer MoEs. Six global prototypes first capture image-wide normal context, while an MTDL-adapted multi-head grouped convolutional branch strengthens 2D local neighborhoods; an independent local extractor then refines the prototypes to guide the INP-Guided Decoder. Under unified multi-class evaluation, GL-INP improves pixel localization on MVTec-AD (98.5% P-AUROC, 67.8% P-F1-max, 95.0% P-AUPRO) and VisA (+1.9% P-AP to 48.1%, +1.1% P-F1-max to 51.8%, +0.4% mAD to 84.0%), while remaining competitive in pixel ranking on Real-IAD (99.1% P-AUROC, 94.7% P-AUPRO).
 
-## Overview
+## Main Contributions
 
-**GL-INP** extends [INP-Former](https://arxiv.org/abs/2503.02424) for **unified multi-class unsupervised industrial anomaly detection** while preserving memory-free inference, the six-prototype decoder interface, and standard reconstruction/coherence objectives.
+1. **Shared-Weight Multi-Layer Sparse MoE**
+   - Applies a single lightweight sparse top-2 MoE (4 experts, no auxiliary balancing loss) shared across intermediate frozen DINOv2 layers (`2–9`).
+   - Enables emergent shallow-to-deep specialization while reducing MoE parameters by **87.5%** compared with layer-specific MoEs.
 
-To overcome uniform multi-layer feature averaging and single-stage global prototype extraction in INP-Former, GL-INP introduces two targeted architectural upgrades:
+2. **Two-Stage Global-to-Local Prototype Extraction with MTDL**
+   - Extracts 6 global prototypes from fused MoE features to anchor image-wide normal semantics.
+   - Enhances 2D patch-grid neighborhood structure via a depth-1, 12-head grouped convolutional branch adapted from MTDL (`TransConv2d`), followed by an independent local extractor that refines the global prototypes before guiding the INP-Guided Decoder.
 
-1. **Shared-Weight Multi-Layer Sparse MoE (`models/MixtureOfExperts.py`)**: Shares a single lightweight linear router and $N_E=4$ two-layer GELU MLP experts (top-$2$ routing, no auxiliary balancing loss) across intermediate frozen DINOv2 layers $\{2\text{--}9\}$, enabling emergent shallow-to-deep specialization while reducing MoE parameters by **87.5%** relative to per-layer MoEs.
-2. **Two-Stage Global-to-Local Prototype Extraction with MTDL (`models/MTDL.py`, `models/inp_former.py`)**: Extracts $M=6$ global prototypes to anchor image-wide normal context, enhances 2D patch-grid neighborhood interactions via a depth-$1$, $12$-head grouped convolutional branch adapted from MTDL (`TransConv2d`), and refines the prototypes with an independent local aggregation block before guiding the INP-Guided Decoder.
+![Overview of GL-INP](assets/fig2_architecture.png)
 
-<p align="center">
-  <img src="assets/fig2_architecture.png" alt="GL-INP Architecture" width="100%">
-</p>
+## Experimental Results
 
----
+### Datasets
+- **MVTec-AD**: 15 categories (5 textures, 10 objects), 3,629 train / 1,725 test images.
+- **VisA**: 12 object categories, 8,659 train / 2,162 test images.
+- **Real-IAD**: 30 multi-view object categories (standard single-view split).
 
-## Main Results
+### Hardware
+- GPU: NVIDIA RTX PRO 6000 Blackwell (96 GB)
 
-Unified multi-class unsupervised anomaly detection and localization results (%) evaluated under the exact same pipeline (`300` epochs, frozen `dinov2reg_vit_base_14`, $M=6$ prototypes):
+### Main Results (%)
 
 | Dataset | Method | I-AUROC | I-AP | I-F1-max | P-AUROC | P-AP | P-F1-max | P-AUPRO | **mAD** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **MVTec-AD** | Dinomaly | 99.6 | 99.8 | 99.1 | 98.3 | 65.6 | 66.9 | 94.4 | 89.1 |
-| *(15 classes)* | INP-Former (reproduced) | **99.7** | **99.9** | **99.2** | 98.4 | **67.5** | 67.5 | 94.8 | **89.6** |
+| **MVTec-AD** | INP-Former (reproduced) | **99.7** | **99.9** | **99.2** | 98.4 | **67.5** | 67.5 | 94.8 | **89.6** |
 | | **GL-INP (Ours)** | **99.7** | **99.9** | **99.2** | **98.5** | 67.3 | **67.8** | **95.0** | **89.6** |
-| **VisA** | Dinomaly | 98.7 | 98.8 | 95.9 | 98.7 | **48.6** | **52.3** | 95.1 | **84.0** |
-| *(12 classes)* | INP-Former (reproduced) | **98.9** | **99.0** | **96.3** | **99.0** | 46.2 | 50.7 | **95.2** | 83.6 |
-| | **GL-INP (Ours)** | **98.9** | **99.0** | **96.3** | **99.0** | **48.1** *(+1.9)* | **51.8** *(+1.1)* | 95.1 | **84.0** *(+0.4)* |
-| **Real-IAD** | Dinomaly | 89.4 | 86.8 | 80.2 | 99.0 | 39.8 | 44.9 | 93.9 | 76.3 |
-| *(30 classes)* | INP-Former (reproduced) | **90.5** | **88.1** | **81.5** | **99.1** | **44.2** | **47.9** | **95.1** | **78.1** |
+| **VisA** | INP-Former (reproduced) | **98.9** | **99.0** | **96.3** | **99.0** | 46.2 | 50.7 | **95.2** | 83.6 |
+| | **GL-INP (Ours)** | **98.9** | **99.0** | **96.3** | **99.0** | **48.1** | **51.8** | 95.1 | **84.0** |
+| **Real-IAD** | INP-Former (reproduced) | **90.5** | **88.1** | **81.5** | **99.1** | **44.2** | **47.9** | **95.1** | **78.1** |
 | | **GL-INP (Ours)** | 90.2 | 87.6 | 80.9 | **99.1** | 42.1 | 46.2 | 94.7 | 77.3 |
 
-### Qualitative Comparison
+![Qualitative Comparison](assets/fig3_qualitative.png)
 
-<p align="center">
-  <img src="assets/fig3_qualitative.png" alt="Qualitative Comparison" width="100%">
-</p>
+## Requirements
 
----
+### Hardware
+- CUDA-capable GPU
 
-## Installation
-
+### Software
+- Python 3.13
+- PyTorch 2.11+ with CUDA
+- Install dependencies:
 ```bash
 git clone https://github.com/KhoiNguyen0000/GL-INP.git
 cd GL-INP
-
-# Create a virtual environment (tested on Python 3.13; PyTorch 2.11 supports up to Python 3.14)
-conda create -n gl-inp python=3.13 -y
-conda activate gl-inp
-
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-> **Note:** Pretrained `dinov2reg_vit_base_14` weights are automatically downloaded and cached under `backbones/weights/` on first run. If you only run the paper's MTDL branch (`--local_type MTDL`), `natten` is not required.
+## Usage
 
----
+### Training
 
-## Dataset Preparation
-
-Download and organize the benchmarks into the following directory layouts:
-
-- **MVTec-AD** & **VisA** (PyTorch/MVTec folder format):
-```text
-/path/to/MVTec-AD/   (or /path/to/VisA/)
-├── <category>/
-│   ├── train/good/
-│   ├── test/
-│   │   ├── good/
-│   │   └── <defect_type>/
-│   └── ground_truth/<defect_type>/
-```
-
-- **Real-IAD** (standard single-view JSON split):
-```text
-/path/to/Real-IAD/
-├── realiad_1024/
-│   └── <category>/...
-└── realiad_jsons/
-    └── realiad_jsons/
-        └── <category>.json
-```
-
----
-
-## Training & Evaluation
-
-### 1. Unified Multi-Class Training (Exact Paper Configurations)
-
-- **MVTec-AD** (`batch_size=16`, `lr=3e-4`, `gamma=4`, `init_std=0.01`, no augmentation):
+- **MVTec-AD**
 ```bash
-python main.py \
-  --dataset MVTec-AD \
-  --data_path /path/to/MVTec-AD \
-  --local_type MTDL --mtdl_depth 1 \
-  --optimizer_profile adamw-linear --lr 3e-4 --weight_decay 1e-4 \
-  --batch_size 16 --total_epochs 300 --loss_weight 0.2 --gamma 4 --seed 1 \
+python main.py --dataset MVTec-AD --data_path /path/to/MVTec-AD \
+  --local_type MTDL --mtdl_depth 1 --optimizer_profile adamw-linear \
+  --lr 3e-4 --weight_decay 1e-4 --batch_size 16 --total_epochs 300 \
+  --loss_weight 0.2 --gamma 4 --seed 1 \
   --inp_extractor_init_std 0.01 --decoder_proj_init_std 0.01
 ```
 
-- **VisA** (`batch_size=16`, `lr=3e-4`, `gamma=3`, `init_std=0.01`, no augmentation):
+- **VisA**
 ```bash
-python main.py \
-  --dataset VisA \
-  --data_path /path/to/VisA \
-  --local_type MTDL --mtdl_depth 1 \
-  --optimizer_profile adamw-linear --lr 3e-4 --weight_decay 1e-4 \
-  --batch_size 16 --total_epochs 300 --loss_weight 0.2 --gamma 3 --seed 1 \
+python main.py --dataset VisA --data_path /path/to/VisA \
+  --local_type MTDL --mtdl_depth 1 --optimizer_profile adamw-linear \
+  --lr 3e-4 --weight_decay 1e-4 --batch_size 16 --total_epochs 300 \
+  --loss_weight 0.2 --gamma 3 --seed 1 \
   --inp_extractor_init_std 0.01 --decoder_proj_init_std 0.01
 ```
 
-- **Real-IAD** (`batch_size=32`, `lr=5e-4`, `gamma=4`, `init_std=0.02`, no augmentation):
+- **Real-IAD**
 ```bash
-python main.py \
-  --dataset Real-IAD \
-  --data_path /path/to/Real-IAD \
-  --local_type MTDL --mtdl_depth 1 \
-  --optimizer_profile adamw-linear --lr 5e-4 --weight_decay 1e-4 \
-  --batch_size 32 --total_epochs 300 --loss_weight 0.2 --gamma 4 --seed 1 \
+python main.py --dataset Real-IAD --data_path /path/to/Real-IAD \
+  --local_type MTDL --mtdl_depth 1 --optimizer_profile adamw-linear \
+  --lr 5e-4 --weight_decay 1e-4 --batch_size 32 --total_epochs 300 \
+  --loss_weight 0.2 --gamma 4 --seed 1 \
   --inp_extractor_init_std 0.02 --decoder_proj_init_std 0.02
 ```
 
-### 2. Evaluation (Testing a Trained Checkpoint)
-
+### Testing
 ```bash
-python main.py \
-  --phase test \
-  --dataset MVTec-AD \
-  --data_path /path/to/MVTec-AD \
-  --local_type MTDL --mtdl_depth 1 \
-  --checkpoint_path /path/to/model.pth
+python main.py --phase test --dataset MVTec-AD --data_path /path/to/MVTec-AD \
+  --local_type MTDL --mtdl_depth 1 --checkpoint_path /path/to/model.pth
 ```
 
-### 3. Component Ablation Flags
+*(Optional ablation flags: add `--no_moe` to disable Shared MoE, or `--no_local` to disable MTDL + Stage-2 Local Extractor.)*
 
-`main.py` natively supports disabling each proposed component individually:
-- **Without Shared MoE** (reverts to uniform layer averaging): add `--no_moe`
-- **Without MTDL + Stage-2 Local Extractor** (reverts to single-stage global INP extraction): add `--no_local`
+## Authors
 
----
+- Nguyen Tan Khoi Nguyen (nguyennguyentankhoi@gmail.com)
+- Huynh Cong Viet Ngu\* (nguhcv@fe.edu.vn)
 
-## Repository Structure
-
-```text
-GL-INP/
-├── main.py                      # Unified multi-class training, evaluation & ablation entry point
-├── models/
-│   ├── inp_former.py            # GL-INP pipeline (Shared MoE + Global-to-Local MTDL + Decoder + Coherence Loss)
-│   ├── MixtureOfExperts.py      # Shared-weight sparse top-k MoE module
-│   ├── MTDL.py                  # TransConv2d / MTDLLocalBlock (2D grouped conv + grouped FFN + BN)
-│   ├── vision_transformer.py    # Global/Local Aggregation_Block & Prototype_Attention decoder blocks
-│   └── vit_encoder.py           # Frozen DINOv2-R backbone loader
-├── utils/
-│   ├── Soft_mining_loss.py      # Soft Mining reconstruction loss
-│   └── evaluate.py              # Image- & pixel-level evaluation metrics (AUROC, AP, F1-max, AUPRO)
-├── data/                        # Dataset loaders for MVTec-AD, VisA, and Real-IAD
-├── assets/                      # Architecture and qualitative comparison figures
-└── requirements.txt
-```
-
----
-
-## Acknowledgements
-
-This repository builds upon [INP-Former](https://arxiv.org/abs/2503.02424), [Dinomaly](https://github.com/guojiajeremy/Dinomaly), [MTDL](https://arxiv.org/abs/2503.00175), and [DINOv2](https://github.com/facebookresearch/dinov2). We thank the authors for releasing their open-source implementations.
-
----
-
-## Citation
-
-If you find this repository helpful for your research, please consider citing:
-
-```bibtex
-@inproceedings{nguyen2026glinp,
-  title     = {GL-INP: Global-to-Local Intrinsic Normal Prototypes with Shared-Weight Mixture-of-Experts for Multi-Class Industrial Anomaly Detection},
-  author    = {Nguyen, Nguyen Tan Khoi and Ngu, Huynh Cong Viet},
-  booktitle = {Proceedings of ...},
-  year      = {2026}
-}
-```
+FPT University, Ho Chi Minh Campus, Vietnam  
+\* Corresponding author
